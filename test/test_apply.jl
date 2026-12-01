@@ -536,6 +536,18 @@ end
     @test_throws ArgumentError simple_update_dense(
         ITensor(), ITensor[ITensor(), ITensor()]; envs = ITensor[], gate_factorization = :cholesky
     )
+
+    @testset "onesite_update! applies in place: $label, blocklength $bl" for (label, virtual) in (("site and virtual legs", 2), ("site legs only", 0)), bl in (5, 2^25)
+        s, t = Index(2, "s"), Index(2, "t")
+        ls = [Index(4 + i, "l$i") for i in 1:virtual]
+        ψ = random_itensor(ComplexF64, ls[1:min(1, virtual)]..., s, ls[2:end]..., t)
+        o = random_itensor(ComplexF64, prime(s), prime(t), s, t)
+        expected = o * prime(ψ, s, t)
+        own = ITensors.data(ψ)
+        u = TensorNetworkQuantumSimulator.onesite_update!(o, ψ; blocklength = bl)
+        @test pointer(ITensors.data(u)) == pointer(own)
+        @test norm(u - expected) <= 1.0e-12 * norm(expected)
+    end
 end
 
 end

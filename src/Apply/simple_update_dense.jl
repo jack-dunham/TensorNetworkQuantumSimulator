@@ -378,7 +378,9 @@ function gate_split(
     return reshape(F1, q1, d1..., k), reshape(F2, q2, d2..., k), svals, err
 end
 
-function onesite_update!(o::ITensor, ψᵥ::ITensor; allocator = TO.DefaultAllocator())
+function onesite_update!(
+        o::ITensor, ψᵥ::ITensor; allocator = TO.DefaultAllocator(), blocklength = GRAM_BLOCKLENGTH
+    )
     is = collect(inds(ψᵥ))
     sinds = collect(commoninds(ψᵥ, o))
     (hasqns(ψᵥ) || isempty(sinds)) && return nothing
@@ -393,19 +395,24 @@ function onesite_update!(o::ITensor, ψᵥ::ITensor; allocator = TO.DefaultAlloc
     pA, pB, pAB = TO.contract_indices(IA, IB, ntuple(identity, N))
 
     own = ITensors.data(ψᵥ)
-    dims = ntuple(i -> dim(is[i]), N)
+    A = _slot(own, ntuple(i -> dim(is[i]), N))
+    g = _as_eltype(eltype(own), gate)
+    backend = TO.DefaultBackend()
+    j = _cut_axis(A, Tuple(pos))
+    ranges = _cut_ranges(A, j, N == ns ? length(A) : blocklength)
     cp = TO.allocator_checkpoint!(allocator)
     try
-        dst = _slot(_scratch_slot(own, allocator), dims)
-        _step!(
-            dst, ITensors.array(ψᵥ), pA, _as_eltype(eltype(own), gate), pB, pAB,
-            TO.DefaultBackend(), allocator
-        )
-        copyto!(_slot(own, dims), dst)
+        buf = _scratch_slot(own, allocator, length(selectdim(A, j, first(ranges))))
+        for r in ranges
+            a = selectdim(A, j, r)
+            s = _slot(buf, size(a))
+            _step!(s, a, pA, g, pB, pAB, backend, allocator)
+            TO.tensoradd!(a, s, _identity_perm(a), false, TO.One(), TO.Zero(), backend, allocator)
+        end
     finally
         TO.allocator_reset!(allocator, cp)
     end
-    return ITensors.itensor(_slot(own, dims), is...)
+    return ITensors.itensor(A, is...)
 end
 
 function simple_update_dense!(
