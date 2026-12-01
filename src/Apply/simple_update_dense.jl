@@ -1,6 +1,6 @@
 using MatrixAlgebraKit: DivideAndConquer, Householder, Jacobi, QRIteration, default_driver,
-    diagview, geqrf!, notrunc, qr_compact!, svd_trunc!, truncerror, truncrank, ungqr!,
-    uppertriangular!
+    diagview, eigh_full!, geqrf!, notrunc, qr_compact!, svd_trunc!, truncerror, truncrank,
+    ungqr!, uppertriangular!
 using TensorOperations: TensorOperations as TO
 
 _as_eltype(::Type{T}, x::AbstractArray) where {T} = eltype(x) === T ? x : convert.(T, x)
@@ -8,9 +8,9 @@ _as_eltype(::Type{T}, x::AbstractArray) where {T} = eltype(x) === T ? x : conver
 _slot(flat::AbstractArray, dims) =
     reshape(prod(dims) == length(flat) ? flat : view(flat, 1:prod(dims)), dims)
 
-function _scratch_slot(own::AbstractArray, allocator)
+function _scratch_slot(own::AbstractArray, allocator, n = length(own))
     ttype = TO.tensoradd_type(eltype(own), own, ((1,), ()), false)
-    return TO.tensoralloc(ttype, (length(own),), Val(true), allocator)
+    return TO.tensoralloc(ttype, (n,), Val(true), allocator)
 end
 
 # cuTENSOR 2.7 rejects permutations from 2^30 elements (contractions from 2^31) when the last extent
@@ -117,6 +117,130 @@ function qr_backward!(own, scratch, Q, Rp, inv_matrices, q_in_scratch, backend, 
         own = similar(scratch, n)
     end
     return bond_into!(_slot(own, udims), cur, Rp, backend, allocator)
+end
+
+const GRAM_BLOCKLENGTH = 2^25
+
+_cut_axis(A, exclude) = argmax(i -> i in exclude ? -1 : size(A, i), 1:ndims(A))
+
+_cut_ranges(A, j, blocklength) =
+    Iterators.partition(axes(A, j), max(1, blocklength ÷ (length(A) ÷ size(A, j))))
+
+_identity_perm(A) = (ntuple(identity, ndims(A)), ())
+
+# Absorbs `mat` into axis `k` of `A`, overwriting `A` one block (cut along another axis) at a time.
+function absorb_inplace!(A, k, mat, transposed, blocklength, backend, allocator)
+    j = _cut_axis(A, (k,))
+    ranges = _cut_ranges(A, j, blocklength)
+    cp = TO.allocator_checkpoint!(allocator)
+    try
+        buf = _scratch_slot(A, allocator, length(selectdim(A, j, first(ranges))))
+        for r in ranges
+            a = selectdim(A, j, r)
+            s = _slot(buf, size(a))
+            absorb_into!(s, a, mat, k, transposed, backend, allocator)
+            TO.tensoradd!(a, s, _identity_perm(a), false, TO.One(), TO.Zero(), backend, allocator)
+        end
+    finally
+        TO.allocator_reset!(allocator, cp)
+    end
+    return A
+end
+
+# `G = A'A` with `A` read as a matrix whose columns are the `domain` axes, summed one block at a time.
+function gram_matrix(A, domain, blocklength, backend, allocator)
+    N, nd = ndims(A), length(domain)
+    ddims = map(d -> size(A, d), domain)
+    IA = ntuple(i -> (p = findfirst(==(i), domain); isnothing(p) ? i : N + p), N)
+    IB = ntuple(i -> (p = findfirst(==(i), domain); isnothing(p) ? i : 2N + p), N)
+    pA, pB, pAB = TO.contract_indices(IA, IB, (ntuple(p -> N + p, nd)..., ntuple(p -> 2N + p, nd)...))
+    G = similar(A, (ddims..., ddims...))
+    j = _cut_axis(A, domain)
+    for (b, r) in enumerate(_cut_ranges(A, j, blocklength))
+        a = selectdim(A, j, r)
+        cp = TO.allocator_checkpoint!(allocator)
+        try
+            TO.tensorcontract!(
+                G, a, pA, true, a, pB, false, pAB, TO.One(), b == 1 ? TO.Zero() : TO.One(),
+                backend, allocator
+            )
+        finally
+            TO.allocator_reset!(allocator, cp)
+        end
+    end
+    n = prod(ddims)
+    return reshape(G, n, n), ddims
+end
+
+# `R' * R == G` and `R⁻¹ * R` the projector onto the kept eigenvectors, keeping at most `rank`
+# eigenvalues and none below `rtol` times the largest.
+function gram_root(G::AbstractMatrix, rank, rtol)
+    n = size(G, 1)
+    D, V = eigh_full!((G + G') / 2)
+    λ = diagview(D)
+    λh = Array(λ)
+    r = min(rank, count(>(rtol * λh[end]), λh))
+    kept = (n - r + 1):n
+    s = sqrt.(λ[kept])
+    Vr = V[:, kept]
+    return copy(Vr') .* s, Vr ./ transpose(s)
+end
+
+function gram_forward!(
+        A, envaxes, matrices, domain, backend, allocator;
+        blocklength = GRAM_BLOCKLENGTH, rtol = 10 * eps(real(eltype(A)))
+    )
+    for k in eachindex(matrices)
+        absorb_inplace!(A, envaxes[k], matrices[k], false, blocklength, backend, allocator)
+    end
+    G, ddims = gram_matrix(A, domain, blocklength, backend, allocator)
+    n = size(G, 1)
+    R, R⁻¹ = gram_root(G, min(n, length(A) ÷ n), rtol)
+    r = size(R, 1)
+    return reshape(R, r, ddims...), reshape(R⁻¹, ddims..., r)
+end
+
+# `A * R⁻¹ * Rp` in `A`'s axis order, the `domain` axes replaced by those of `Rp`, then the inverse
+# environments absorbed. Overwrites `A` when the bond keeps its size and frees `own` otherwise.
+function gram_backward!(
+        own, A, envaxes, domain, R⁻¹, Rp, inv_matrices, backend, allocator;
+        blocklength = GRAM_BLOCKLENGTH
+    )
+    N, nd, r = ndims(A), length(domain), size(R⁻¹, ndims(R⁻¹))
+    X = reshape(
+        reshape(R⁻¹, :, r) * reshape(_as_eltype(eltype(A), Rp), r, :),
+        size(R⁻¹)[1:nd]..., size(Rp)[2:end]...
+    )
+    udims = ntuple(i -> (p = findfirst(==(i), domain); isnothing(p) ? size(A, i) : size(Rp, 1 + p)), N)
+    IA = ntuple(i -> (p = findfirst(==(i), domain); isnothing(p) ? i : N + p), N)
+    IX = (ntuple(p -> N + p, nd)..., ntuple(p -> 2N + p, nd)...)
+    IU = ntuple(i -> (p = findfirst(==(i), domain); isnothing(p) ? i : 2N + p), N)
+    pA, pX, pAU = TO.contract_indices(IA, IX, IU)
+
+    inplace = udims == size(A)
+    U = inplace ? A : similar(A, udims)
+    j = _cut_axis(A, domain)
+    ranges = _cut_ranges(length(U) > length(A) ? U : A, j, blocklength)
+    cp = TO.allocator_checkpoint!(allocator)
+    try
+        buf = _scratch_slot(A, allocator, length(selectdim(U, j, first(ranges))))
+        for rg in ranges
+            u = selectdim(U, j, rg)
+            s = _slot(buf, size(u))
+            _step!(s, selectdim(A, j, rg), pA, X, pX, pAU, backend, allocator)
+            TO.tensoradd!(u, s, _identity_perm(u), false, TO.One(), TO.Zero(), backend, allocator)
+        end
+    finally
+        TO.allocator_reset!(allocator, cp)
+    end
+    if !inplace
+        free_scratch_buffer!(A)
+        free_scratch_buffer!(own)
+    end
+    for k in eachindex(inv_matrices)
+        absorb_inplace!(U, envaxes[k], inv_matrices[k], true, blocklength, backend, allocator)
+    end
+    return U
 end
 
 const DENSE_SVD_KWARGS = (:maxdim, :mindim, :cutoff, :alg)
@@ -292,10 +416,20 @@ function dense_update_setup(ψᵥ::ITensor, side_envs, legs, sinds, lb, sqrt_cut
     return (;
         array = ITensors.array(ψᵥ),
         perm = ntuple(i -> findfirst(==(target[i]), is), length(is)),
+        inds = is,
+        nlegs = length(legs),
         own = ITensors.data(ψᵥ),
         matrices = mats(first.(roots)),
         inv_matrices = mats(dag.(last.(roots))),
     )
+end
+
+gram_axes(setup) = setup.perm[1:setup.nlegs], setup.perm[(setup.nlegs + 1):end]
+
+function check_gate_factorization(f)
+    f in (:qr, :gram) ||
+        throw(ArgumentError("`gate_factorization` must be `:qr` or `:gram`, got $(repr(f))."))
+    return f
 end
 
 bond_values(svals, newbond::Index) = ITensors.diag_itensor(svals, newbond, sim(newbond))
@@ -328,9 +462,10 @@ end
 function simple_update_dense_boundary(
         o::ITensor, ψᵥ::ITensor;
         envs, lb::Index, compute::Bool, other_rank::Integer, comm::MPI.Comm,
-        normalize_tensors = true, sqrt_cutoff = nothing,
+        normalize_tensors = true, sqrt_cutoff = nothing, gate_factorization = :qr,
         allocator = TO.DefaultAllocator(), apply_kwargs...
     )
+    gram = check_gate_factorization(gate_factorization) === :gram
     @assert all(ndims(env) == 2 for env in envs)
     all(in(DENSE_SVD_KWARGS), keys(apply_kwargs)) || error(
         "simple_update_dense_boundary: cannot honour apply kwargs " *
@@ -345,13 +480,18 @@ function simple_update_dense_boundary(
     backend = TO.DefaultBackend()
 
     cp = TO.allocator_checkpoint!(allocator)
-    scratch = _scratch_slot(setup.own, allocator)
-    Q, R, q_in_scratch = qr_forward!(
-        setup.own, scratch, setup.array, setup.perm, setup.matrices, backend, allocator
-    )
-    # A reshaped CuArray holds its own reference to `own`'s buffer, which would otherwise keep it
-    # allocated through `qr_backward!`'s `free_scratch_buffer!(own)`.
-    free_scratch_buffer!(setup.array)
+    if gram
+        envaxes, domain = gram_axes(setup)
+        R, R⁻¹ = gram_forward!(setup.array, envaxes, setup.matrices, domain, backend, allocator)
+    else
+        scratch = _scratch_slot(setup.own, allocator)
+        Q, R, q_in_scratch = qr_forward!(
+            setup.own, scratch, setup.array, setup.perm, setup.matrices, backend, allocator
+        )
+        # A reshaped CuArray holds its own reference to `own`'s buffer, which would otherwise keep it
+        # allocated through `qr_backward!`'s `free_scratch_buffer!(own)`.
+        free_scratch_buffer!(setup.array)
+    end
 
     if compute
         Rother, isother = recv_factor(R, comm; source = other_rank)
@@ -374,9 +514,16 @@ function simple_update_dense_boundary(
     end
 
     u = try
-        qr_backward!(
-            setup.own, scratch, Q, Rp, setup.inv_matrices, q_in_scratch, backend, allocator
-        )
+        if gram
+            gram_backward!(
+                setup.own, setup.array, envaxes, domain, R⁻¹, Rp, setup.inv_matrices,
+                backend, allocator
+            )
+        else
+            qr_backward!(
+                setup.own, scratch, Q, Rp, setup.inv_matrices, q_in_scratch, backend, allocator
+            )
+        end
     finally
         TO.allocator_reset!(allocator, cp)
     end
@@ -385,14 +532,16 @@ function simple_update_dense_boundary(
         rmul!(u, inv(norm(u)))
         svals = normalize(svals)
     end
-    return ITensors.itensor(u, legs..., sinds..., newbond), bond_values(svals, newbond), err
+    uinds = gram ? replace(setup.inds, lb => newbond) : Index[legs..., sinds..., newbond]
+    return ITensors.itensor(u, uinds...), bond_values(svals, newbond), err
 end
 
 function simple_update_dense(
         o::ITensor, ψ⃗::Vector{<:ITensor};
-        envs, normalize_tensors = true, sqrt_cutoff = nothing,
+        envs, normalize_tensors = true, sqrt_cutoff = nothing, gate_factorization = :qr,
         allocator = TO.DefaultAllocator(), apply_kwargs...
     )
+    gram = check_gate_factorization(gate_factorization) === :gram
     fallback() = simple_update(o, ψ⃗; envs, normalize_tensors, sqrt_cutoff, apply_kwargs...)
 
     length(ψ⃗) == 2 || return fallback()
@@ -417,6 +566,7 @@ function simple_update_dense(
     )
     fill!(ψ⃗, ITensor())
     backend = TO.DefaultBackend()
+    gram && return simple_update_dense_gram(setups, gate, lb, normalize_tensors, allocator; apply_kwargs...)
 
     cp = TO.allocator_checkpoint!(allocator)
     try
@@ -450,4 +600,30 @@ function simple_update_dense(
     finally
         TO.allocator_reset!(allocator, cp)
     end
+end
+
+function simple_update_dense_gram(setups, gate, lb, normalize_tensors, allocator; apply_kwargs...)
+    backend = TO.DefaultBackend()
+    ax = map(gram_axes, setups)
+    fwd = ntuple(
+        i -> gram_forward!(
+            setups[i].array, ax[i][1], setups[i].matrices, ax[i][2], backend, allocator
+        ), 2
+    )
+    R1, R2, svals, err = gate_split(gate, fwd[1][1], fwd[2][1]; allocator, apply_kwargs...)
+    us = ntuple(
+        i -> gram_backward!(
+            setups[i].own, setups[i].array, ax[i]..., fwd[i][2], (R1, R2)[i],
+            setups[i].inv_matrices, backend, allocator
+        ), 2
+    )
+    if normalize_tensors
+        foreach(u -> rmul!(u, inv(norm(u))), us)
+        svals = normalize(svals)
+    end
+    newbond = Index(length(svals), "Link,l")
+    updated_tensors = ITensor[
+        ITensors.itensor(us[i], replace(setups[i].inds, lb => newbond)...) for i in 1:2
+    ]
+    return updated_tensors, bond_values(svals, newbond), err
 end

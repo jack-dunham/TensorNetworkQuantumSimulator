@@ -410,3 +410,111 @@ end
 end
 
 end
+
+@eval module $(gensym())
+using ITensors: ITensors, Index, ITensor, commoninds, dag, dim, inds, prime, random_itensor
+using LinearAlgebra: I, diag, norm, transpose
+using Random: Random
+using TensorNetworkQuantumSimulator: TensorNetworkQuantumSimulator, gram_backward!,
+    gram_forward!, simple_update_dense
+using Test: @test, @testset, @test_throws
+
+const TOPS = TensorNetworkQuantumSimulator.TensorOperations
+const BK = TOPS.DefaultBackend()
+const AL = TOPS.DefaultAllocator()
+
+function absorb_reference(tensor, matrices, axes; transposed = false)
+    t = copy(tensor)
+    for (k, matrix) in zip(axes, matrices)
+        M = transposed ? matrix : transpose(matrix)
+        t = mapslices(v -> M * v, t; dims = k)
+    end
+    return t
+end
+
+# Environment axes interleaved with the domain axes, so the axis bookkeeping cannot assume an order.
+function gram_case(elt, k; a = 5, d = 2, b = 3)
+    dims = (a, d, ntuple(_ -> a, k - 1)..., b)
+    envaxes = (1, ntuple(i -> 2 + i, k - 1)...)
+    A = randn(elt, dims...)
+    envs = ntuple(_ -> randn(elt, a, a), k)
+    return A, envaxes, (2, length(dims)), envs
+end
+
+@testset "Gram factorization" begin
+    Random.seed!(4321)
+
+    @testset "gram_forward! factorizes the absorbed tensor: $elt, $k env legs, blocklength $bl" for elt in (Float64, ComplexF64), k in 1:3, bl in (7, 2^25)
+        A, envaxes, domain, envs = gram_case(elt, k)
+        want = absorb_reference(A, envs, envaxes)
+        R, R⁻¹ = gram_forward!(copy(A), envaxes, envs, domain, BK, AL; blocklength = bl)
+        rest = setdiff(1:ndims(A), domain)
+        P = permutedims(want, (rest..., domain...))
+        m, n = prod(size(A, i) for i in rest), prod(size(A, i) for i in domain)
+        W = reshape(P, m, n)
+        r = size(R, 1)
+        Rm, R⁻¹m = reshape(R, r, n), reshape(R⁻¹, n, r)
+        @test size(R)[2:end] == map(i -> size(A, i), domain)
+        @test r == min(m, n)
+        @test Rm' * Rm ≈ W' * W
+        @test W * R⁻¹m * Rm ≈ W
+        Q = W * R⁻¹m
+        @test Q' * Q ≈ I
+    end
+
+    @testset "gram_backward! inverts gram_forward!: $k env legs, blocklength $bl" for k in 1:3, bl in (7, 2^25)
+        A, envaxes, domain, envs = gram_case(ComplexF64, k)
+        inv_envs = map(m -> transpose(inv(m)), envs)
+        B = copy(A)
+        R, R⁻¹ = gram_forward!(B, envaxes, envs, domain, BK, AL; blocklength = bl)
+        u = gram_backward!(vec(B), B, envaxes, domain, R⁻¹, R, inv_envs, BK, AL; blocklength = bl)
+        @test u ≈ A
+        @test u === B
+    end
+
+    # A truncated bond and a grown one both change the tensor's size, so the result is a new array.
+    @testset "gram_backward! handles a bond of $c" for c in (1, 2, 6)
+        A, envaxes, domain, envs = gram_case(ComplexF64, 2)
+        inv_envs = map(m -> transpose(inv(m)), envs)
+        B = copy(A)
+        R, R⁻¹ = gram_forward!(B, envaxes, envs, domain, BK, AL; blocklength = 7)
+        Rp = randn(ComplexF64, size(R, 1), size(R, 2), c)
+        u = gram_backward!(vec(B), copy(B), envaxes, domain, R⁻¹, Rp, inv_envs, BK, AL; blocklength = 7)
+        X = reshape(reshape(R⁻¹, :, size(R, 1)) * reshape(Rp, size(R, 1), :), size(R)[2:end]..., 2, c)
+        absorbed = permutedims(B, (1, 3, 2, 4))
+        V = reshape(reshape(absorbed, 25, 6) * reshape(X, 6, 2c), 5, 5, 2, c)
+        want = absorb_reference(permutedims(V, (1, 3, 2, 4)), inv_envs, envaxes; transposed = true)
+        @test size(u) == (5, 2, 5, c)
+        @test u ≈ want
+    end
+
+    @testset "simple_update_dense :gram agrees with :qr: $elt, $kw" for elt in (Float32, Float64, ComplexF64), kw in ((; maxdim = 16), (; maxdim = 3), (; maxdim = 1))
+        a, d = 4, 2
+        b, s1, s2 = Index(3, "b"), Index(d, "s1"), Index(d, "s2")
+        l1, l2, l3 = Index(a, "l1"), Index(a, "l2"), Index(a, "l3")
+        ψ1 = random_itensor(elt, l1, s1, l2, b)
+        ψ2 = random_itensor(elt, b, s2, l3)
+        envs = map((l1, l2, l3)) do l
+            X = random_itensor(elt, l, Index(a, "x"))
+            X * dag(prime(X, l))
+        end |> collect
+        o = random_itensor(elt, prime(s1), prime(s2), s1, s2)
+        run(f) = simple_update_dense(
+            o, ITensor[copy(ψ1), copy(ψ2)]; envs, gate_factorization = f, kw...
+        )
+        (q1, q2), sq, eq = run(:qr)
+        (g1, g2), sg, eg = run(:gram)
+        tol = 100 * sqrt(eps(real(elt)))
+        @test norm(q1 * q2 - g1 * g2) <= tol * norm(q1 * q2)
+        @test diag(ITensors.array(ITensors.dense(sg))) ≈ diag(ITensors.array(ITensors.dense(sq))) rtol = tol
+        @test isapprox(eq, eg; atol = tol)
+        @test sort(dim.(inds(g1))) == sort(dim.(inds(q1)))
+        @test length(commoninds(g1, g2)) == 1
+    end
+
+    @test_throws ArgumentError simple_update_dense(
+        ITensor(), ITensor[ITensor(), ITensor()]; envs = ITensor[], gate_factorization = :cholesky
+    )
+end
+
+end

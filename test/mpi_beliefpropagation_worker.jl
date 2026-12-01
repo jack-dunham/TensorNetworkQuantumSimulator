@@ -406,8 +406,9 @@ function check_apply(case, ψ_reference, local_ψ)
         ":boundary claimed for a gate inside one rank"
     )
 
+    mpi_apply_kwargs = (; apply_kwargs..., gate_factorization = get(case, :gate_factorization, :qr))
     mpi_bpc, mpi_errs = TNQS.apply_gates(
-        itensors, mpi_bpc; gate_vertices, apply_kwargs, bp_update_kwargs
+        itensors, mpi_bpc; gate_vertices, apply_kwargs = mpi_apply_kwargs, bp_update_kwargs
     )
 
     check(mpi_bpc isa TNQS.BeliefPropagationCacheMPI, "cache survives apply_gates")
@@ -479,6 +480,9 @@ const CASES = Dict(
     "apply_path" => (run_apply_case, apply_path_case),
     "apply_ring" => (run_apply_case, apply_ring_case),
     "apply_comb" => (run_apply_case, apply_comb_case),
+    "apply_path_gram" => (run_apply_case, () -> (; apply_path_case()..., gate_factorization = :gram)),
+    "apply_ring_gram" => (run_apply_case, () -> (; apply_ring_case()..., gate_factorization = :gram)),
+    "apply_comb_gram" => (run_apply_case, () -> (; apply_comb_case()..., gate_factorization = :gram)),
     "entry_path" => (run_entrypoint_apply_case, apply_path_case),
     "entry_comb" => (run_entrypoint_apply_case, apply_comb_case),
     "localbuild_path" => (run_localbuild_apply_case, apply_path_case),

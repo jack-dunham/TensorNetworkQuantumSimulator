@@ -14,6 +14,9 @@ end
     @test run_mpi_worker("apply_ring", 2)
     # Boundary vertices of degree 3, so the gate across the cut takes the thin-QR branch.
     @test run_mpi_worker("apply_comb", 2)
+    @test run_mpi_worker("apply_path_gram", 2)
+    @test run_mpi_worker("apply_ring_gram", 2)
+    @test run_mpi_worker("apply_comb_gram", 2)
 end
 
 # apply_gates_mpi converts the circuit itself, which a gate on a cut edge can only survive if the
