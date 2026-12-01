@@ -467,25 +467,46 @@ end
         inv_envs = map(m -> transpose(inv(m)), envs)
         B = copy(A)
         R, R⁻¹ = gram_forward!(B, envaxes, envs, domain, BK, AL; blocklength = bl)
-        u = gram_backward!(vec(B), B, envaxes, domain, R⁻¹, R, inv_envs, BK, AL; blocklength = bl)
+        u, order = gram_backward!(vec(B), B, envaxes, domain, R⁻¹, R, inv_envs, BK, AL; blocklength = bl)
+        @test order == ntuple(identity, ndims(A))
         @test u ≈ A
         @test u === B
     end
 
-    # A truncated bond and a grown one both change the tensor's size, so the result is a new array.
-    @testset "gram_backward! handles a bond of $c" for c in (1, 2, 6)
-        A, envaxes, domain, envs = gram_case(ComplexF64, 2)
+    # The bond is last, an environment axis is last, or a site is last. A changed size is written into
+    # spare capacity in the first two layouts and into a new buffer, bond last, in the third.
+    layouts = [
+        ("bond last", (5, 2, 5, 3), (1, 3), (2, 4)),
+        ("environment last", (5, 2, 3, 5), (1, 4), (2, 3)),
+        ("site last", (5, 3, 5, 2), (1, 3), (4, 2)),
+    ]
+    @testset "gram_backward! with $label, bond 3 => $c, capacity $extra" for (label, dims, envaxes, domain) in layouts, c in (1, 2, 3, 6), extra in (0, 40)
+        A = randn(ComplexF64, dims...)
+        envs = ntuple(_ -> randn(ComplexF64, 5, 5), 2)
         inv_envs = map(m -> transpose(inv(m)), envs)
-        B = copy(A)
+        n = length(A)
+        parentbuf = randn(ComplexF64, n * 2 + extra)
+        own = extra == 0 ? Vector{ComplexF64}(undef, n) : view(parentbuf, 1:n)
+        B = reshape(own, dims)
+        copyto!(B, A)
         R, R⁻¹ = gram_forward!(B, envaxes, envs, domain, BK, AL; blocklength = 7)
+        absorbed = copy(B)
         Rp = randn(ComplexF64, size(R, 1), size(R, 2), c)
-        u = gram_backward!(vec(B), copy(B), envaxes, domain, R⁻¹, Rp, inv_envs, BK, AL; blocklength = 7)
-        X = reshape(reshape(R⁻¹, :, size(R, 1)) * reshape(Rp, size(R, 1), :), size(R)[2:end]..., 2, c)
-        absorbed = permutedims(B, (1, 3, 2, 4))
-        V = reshape(reshape(absorbed, 25, 6) * reshape(X, 6, 2c), 5, 5, 2, c)
-        want = absorb_reference(permutedims(V, (1, 3, 2, 4)), inv_envs, envaxes; transposed = true)
-        @test size(u) == (5, 2, 5, c)
-        @test u ≈ want
+
+        rest = Tuple(setdiff(1:4, domain))
+        W = reshape(permutedims(absorbed, (rest..., domain...)), 25, 6)
+        X = reshape(R⁻¹, 6, :) * reshape(Rp, size(R, 1), :)
+        V = reshape(W * X, 5, 5, size(Rp)[2:end]...)
+        newdims = ntuple(i -> i in rest ? dims[i] : size(Rp, 1 + findfirst(==(i), domain)), 4)
+        V = permutedims(V, invperm((rest..., domain...)))
+        want = absorb_reference(V, inv_envs, envaxes; transposed = true)
+
+        u, order = gram_backward!(own, B, envaxes, domain, R⁻¹, Rp, inv_envs, BK, AL; blocklength = 7, capacity = 2n)
+        fits = prod(newdims) <= (extra > 0 ? length(parentbuf) : n)
+        inplace = c == 3 || (fits && label != "site last")
+        @test order == (inplace ? (1, 2, 3, 4) : (rest..., domain...))
+        @test u ≈ permutedims(want, order)
+        @test (pointer(u) == pointer(parentbuf)) == (inplace && extra > 0)
     end
 
     @testset "simple_update_dense :gram agrees with :qr: $elt, $kw" for elt in (Float32, Float64, ComplexF64), kw in ((; maxdim = 16), (; maxdim = 3), (; maxdim = 1))

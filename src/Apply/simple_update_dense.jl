@@ -173,17 +173,19 @@ function gram_matrix(A, domain, blocklength, backend, allocator)
 end
 
 # `R' * R == G` and `R⁻¹ * R` the projector onto the kept eigenvectors, keeping at most `rank`
-# eigenvalues and none below `rtol` times the largest.
+# eigenvalues and none below `rtol` times the largest. Solved in 64 bits: cuSOLVER's `heevd` returns
+# NaN eigenvectors for some ComplexF32 Gram matrices with finite entries.
 function gram_root(G::AbstractMatrix, rank, rtol)
-    n = size(G, 1)
-    D, V = eigh_full!((G + G') / 2)
+    n, T = size(G, 1), eltype(G)
+    Gw = _as_eltype(promote_type(T, Float64), G)
+    D, V = eigh_full!((Gw + Gw') / 2)
     λ = diagview(D)
     λh = Array(λ)
     r = min(rank, count(>(rtol * λh[end]), λh))
     kept = (n - r + 1):n
     s = sqrt.(λ[kept])
     Vr = V[:, kept]
-    return copy(Vr') .* s, Vr ./ transpose(s)
+    return _as_eltype(T, copy(Vr') .* s), _as_eltype(T, Vr ./ transpose(s))
 end
 
 function gram_forward!(
@@ -200,47 +202,88 @@ function gram_forward!(
     return reshape(R, r, ddims...), reshape(R⁻¹, ddims..., r)
 end
 
-# `A * R⁻¹ * Rp` in `A`'s axis order, the `domain` axes replaced by those of `Rp`, then the inverse
-# environments absorbed. Overwrites `A` when the bond keeps its size and frees `own` otherwise.
+# A buffer's usable length from its first element, and its first `n` elements as a vector. A GPU
+# caller extends both to `CuVector`, whose `maxsize` keeps the capacity of a prefix.
+buffer_capacity(x::AbstractVector) = length(x)
+buffer_capacity(x::SubArray{<:Any, 1, <:Vector, <:Tuple{UnitRange}}) =
+    length(parent(x)) - first(only(parentindices(x))) + 1
+buffer_prefix(x::AbstractVector, n) = n == length(x) ? x : view(x, 1:n)
+function buffer_prefix(x::SubArray{<:Any, 1, <:Vector, <:Tuple{UnitRange}}, n)
+    i = first(only(parentindices(x)))
+    return view(parent(x), i:(i + n - 1))
+end
+
+_keeps_capacity(own) = buffer_capacity(buffer_prefix(similar(own, 2), 1)) == 2
+
+# Elements of the largest tensor `maxdim` allows, with the environment axes and the bond at `maxdim`.
+function gram_capacity(A, envaxes, domain, maxdim)
+    isnothing(maxdim) && return 0
+    virtual = (envaxes..., last(domain))
+    return prod(i -> i in virtual ? max(size(A, i), maxdim) : size(A, i), 1:ndims(A))
+end
+
+# `A * R⁻¹ * Rp`, the `domain` axes replaced by those of `Rp`, then the inverse environments absorbed.
+# Returns the tensor and the order of `A`'s axes it is stored in.
 function gram_backward!(
         own, A, envaxes, domain, R⁻¹, Rp, inv_matrices, backend, allocator;
-        blocklength = GRAM_BLOCKLENGTH
+        blocklength = GRAM_BLOCKLENGTH, capacity = 0
     )
     N, nd, r = ndims(A), length(domain), size(R⁻¹, ndims(R⁻¹))
     X = reshape(
         reshape(R⁻¹, :, r) * reshape(_as_eltype(eltype(A), Rp), r, :),
         size(R⁻¹)[1:nd]..., size(Rp)[2:end]...
     )
-    udims = ntuple(i -> (p = findfirst(==(i), domain); isnothing(p) ? size(A, i) : size(Rp, 1 + p)), N)
+    newsize(i) = (p = findfirst(==(i), domain); isnothing(p) ? size(A, i) : size(Rp, 1 + p))
+    n = prod(newsize, 1:N)
+    fits = n <= buffer_capacity(own)
+
+    # With the bond last, every environment fibre keeps its offsets as the bond changes extent. With
+    # an environment axis last, a block along it overlaps only later input blocks when growing.
+    reverse_blocks = false
+    if n == length(A) || (fits && last(domain) == N)
+        order, j, U = ntuple(identity, N), _cut_axis(A, domain), nothing
+    elseif fits && !(N in domain)
+        order, j, U, reverse_blocks = ntuple(identity, N), N, nothing, n > length(A)
+    else
+        rest = Tuple(setdiff(1:N, domain))
+        order, j = (rest..., domain...), _cut_axis(A, domain)
+        buf = similar(own, n > length(A) && _keeps_capacity(own) ? max(n, capacity) : n)
+        U = reshape(buffer_prefix(buf, n), map(newsize, order))
+    end
+    shared = isnothing(U)
+    if shared
+        U = n == length(A) ? A : reshape(buffer_prefix(own, n), map(newsize, order))
+    end
+
+    label(i) = (p = findfirst(==(i), domain); isnothing(p) ? i : 2N + p)
     IA = ntuple(i -> (p = findfirst(==(i), domain); isnothing(p) ? i : N + p), N)
     IX = (ntuple(p -> N + p, nd)..., ntuple(p -> 2N + p, nd)...)
-    IU = ntuple(i -> (p = findfirst(==(i), domain); isnothing(p) ? i : 2N + p), N)
-    pA, pX, pAU = TO.contract_indices(IA, IX, IU)
+    pA, pX, pAU = TO.contract_indices(IA, IX, map(label, order))
 
-    inplace = udims == size(A)
-    U = inplace ? A : similar(A, udims)
-    j = _cut_axis(A, domain)
-    ranges = _cut_ranges(length(U) > length(A) ? U : A, j, blocklength)
+    qj = findfirst(==(j), order)
+    perslice = max(length(A), length(U)) ÷ size(A, j)
+    ranges = collect(Iterators.partition(axes(A, j), max(1, blocklength ÷ perslice)))
     cp = TO.allocator_checkpoint!(allocator)
     try
-        buf = _scratch_slot(A, allocator, length(selectdim(U, j, first(ranges))))
-        for rg in ranges
-            u = selectdim(U, j, rg)
-            s = _slot(buf, size(u))
+        scratch = _scratch_slot(A, allocator, length(selectdim(U, qj, first(ranges))))
+        for rg in (reverse_blocks ? reverse(ranges) : ranges)
+            u = selectdim(U, qj, rg)
+            s = _slot(scratch, size(u))
             _step!(s, selectdim(A, j, rg), pA, X, pX, pAU, backend, allocator)
             TO.tensoradd!(u, s, _identity_perm(u), false, TO.One(), TO.Zero(), backend, allocator)
         end
     finally
         TO.allocator_reset!(allocator, cp)
     end
-    if !inplace
+    if !shared
         free_scratch_buffer!(A)
         free_scratch_buffer!(own)
     end
     for k in eachindex(inv_matrices)
-        absorb_inplace!(U, envaxes[k], inv_matrices[k], true, blocklength, backend, allocator)
+        q = findfirst(==(envaxes[k]), order)
+        absorb_inplace!(U, q, inv_matrices[k], true, blocklength, backend, allocator)
     end
-    return U
+    return U, order
 end
 
 const DENSE_SVD_KWARGS = (:maxdim, :mindim, :cutoff, :alg)
@@ -517,7 +560,8 @@ function simple_update_dense_boundary(
         if gram
             gram_backward!(
                 setup.own, setup.array, envaxes, domain, R⁻¹, Rp, setup.inv_matrices,
-                backend, allocator
+                backend, allocator;
+                capacity = gram_capacity(setup.array, envaxes, domain, get(apply_kwargs, :maxdim, nothing))
             )
         else
             qr_backward!(
@@ -528,11 +572,16 @@ function simple_update_dense_boundary(
         TO.allocator_reset!(allocator, cp)
     end
 
+    if gram
+        u, order = u
+        uinds = replace(setup.inds, lb => newbond)[collect(order)]
+    else
+        uinds = Index[legs..., sinds..., newbond]
+    end
     if normalize_tensors
         rmul!(u, inv(norm(u)))
         svals = normalize(svals)
     end
-    uinds = gram ? replace(setup.inds, lb => newbond) : Index[legs..., sinds..., newbond]
     return ITensors.itensor(u, uinds...), bond_values(svals, newbond), err
 end
 
@@ -611,19 +660,23 @@ function simple_update_dense_gram(setups, gate, lb, normalize_tensors, allocator
         ), 2
     )
     R1, R2, svals, err = gate_split(gate, fwd[1][1], fwd[2][1]; allocator, apply_kwargs...)
-    us = ntuple(
+    maxdim = get(apply_kwargs, :maxdim, nothing)
+    back = ntuple(
         i -> gram_backward!(
             setups[i].own, setups[i].array, ax[i]..., fwd[i][2], (R1, R2)[i],
-            setups[i].inv_matrices, backend, allocator
+            setups[i].inv_matrices, backend, allocator;
+            capacity = gram_capacity(setups[i].array, ax[i]..., maxdim)
         ), 2
     )
+    us = first.(back)
     if normalize_tensors
         foreach(u -> rmul!(u, inv(norm(u))), us)
         svals = normalize(svals)
     end
     newbond = Index(length(svals), "Link,l")
     updated_tensors = ITensor[
-        ITensors.itensor(us[i], replace(setups[i].inds, lb => newbond)...) for i in 1:2
+        ITensors.itensor(us[i], replace(setups[i].inds, lb => newbond)[collect(back[i][2])]...)
+            for i in 1:2
     ]
     return updated_tensors, bond_values(svals, newbond), err
 end
