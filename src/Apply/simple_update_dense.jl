@@ -1,5 +1,6 @@
 using MatrixAlgebraKit: DivideAndConquer, Householder, Jacobi, QRIteration, default_driver,
-    diagview, eigh_full!, geqrf!, notrunc, qr_compact!, svd_trunc!, truncerror, truncrank,
+    diagview, eigh_full!, geqrf!, notrunc, qr_compact!, svd_compact!, svd_trunc!, truncerror,
+    truncrank,
     ungqr!, uppertriangular!
 using TensorOperations: TensorOperations as TO
 
@@ -298,17 +299,56 @@ function truncation_strategy(; maxdim = nothing, mindim = nothing, cutoff = noth
     return isnothing(mindim) ? trunc : trunc | truncrank(mindim)
 end
 
+# A truncated SVD from a Gaussian sketch of `maxdim + oversample` columns refined by `niter` power
+# iterations (Halko, Martinsson and Tropp 2011); requires `maxdim`.
+struct RandomizedSVD
+    oversample::Int
+    niter::Int
+end
+RandomizedSVD(; oversample = 64, niter = 2) = RandomizedSVD(oversample, niter)
+
 function svd_algorithm(alg::AbstractString)
     alg == "divide_and_conquer" && return DivideAndConquer()
     alg == "qr_iteration" && return QRIteration()
     alg == "jacobi_algorithm" && return Jacobi()
+    alg == "randomized" && return RandomizedSVD()
     return error(
         "svd_algorithm: no MatrixAlgebraKit counterpart for alg $(repr(alg)). Pass " *
-            "\"divide_and_conquer\", \"qr_iteration\", \"jacobi_algorithm\", or a " *
-            "MatrixAlgebraKit algorithm."
+            "\"divide_and_conquer\", \"qr_iteration\", \"jacobi_algorithm\", \"randomized\", " *
+            "or a MatrixAlgebraKit algorithm."
     )
 end
 svd_algorithm(alg) = alg
+
+trunc_svd!(M, alg; maxdim, mindim, cutoff) =
+    svd_trunc!(M; trunc = truncation_strategy(; maxdim, mindim, cutoff), alg)
+
+# Falls back to the full SVD when the sketch would span the smaller side of `M`. The discarded
+# weight is taken from `norm(M)`, so it includes the weight outside the sketched range.
+function trunc_svd!(M, alg::RandomizedSVD; maxdim, mindim, cutoff)
+    m, n = size(M)
+    isnothing(maxdim) && throw(ArgumentError("RandomizedSVD requires maxdim"))
+    l = min(maxdim + alg.oversample, m, n)
+    l == min(m, n) && return trunc_svd!(M, nothing; maxdim, mindim, cutoff)
+
+    total = Float64(norm(M))^2
+    Q = first(qr_compact!(M * copyto!(similar(M, n, l), randn(eltype(M), n, l))))
+    for _ in 1:alg.niter
+        Q = first(qr_compact!(M * first(qr_compact!(M' * Q))))
+    end
+    W, S, Zᴴ = svd_compact!(M' * Q)
+    s = diagview(S)
+    w = abs2.(Float64.(Array(s)))
+    outside = max(total - sum(w), 0.0)
+    tail = reverse(cumsum(reverse(w)))
+    r = isnothing(cutoff) ? l :
+        something(findfirst(k -> outside + get(tail, k + 1, 0.0) <= cutoff * total, 1:l), l)
+    r = min(r, maxdim)
+    isnothing(mindim) || (r = max(r, min(mindim, l)))
+    U = Q * copy(Zᴴ[1:r, :]')
+    Vᴴ = copy(W[:, 1:r]')
+    return U, Diagonal(s[1:r]), Vᴴ, real(eltype(M))(sqrt(outside + get(tail, r + 1, 0.0)))
+end
 
 function gate_array(o::ITensor, sinds)
     ins = prime.(sinds)
@@ -359,10 +399,7 @@ function gate_split(
         TO.tensorcontract!(
             M, T, qA, false, G, qB, false, qAB, TO.One(), TO.Zero(), backend, allocator
         )
-        svd_trunc!(
-            reshape(M, rows, cols);
-            trunc = truncation_strategy(; maxdim, mindim, cutoff), alg = svd_algorithm(alg),
-        )
+        trunc_svd!(reshape(M, rows, cols), svd_algorithm(alg); maxdim, mindim, cutoff)
     finally
         TO.allocator_reset!(allocator, cp)
     end

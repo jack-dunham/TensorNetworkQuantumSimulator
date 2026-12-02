@@ -148,7 +148,7 @@ end
 end
 
 @eval module $(gensym())
-using LinearAlgebra: Diagonal, I, istriu, norm, svd, transpose
+using LinearAlgebra: Diagonal, I, diag, istriu, norm, svd, transpose
 using Random: Random
 using TensorNetworkQuantumSimulator: TensorNetworkQuantumSimulator, absorb_into!, gate_split,
     qr_backward!, qr_forward!, simple_update_dense!, truncation_strategy
@@ -368,6 +368,39 @@ end
         end
 
         @test keep(0.2) < length(full)          # the cutoff case must actually drop something
+    end
+
+    @testset "RandomizedSVD matches the exact truncation: $elt, $kw" for elt in (Float64, ComplexF64), kw in ((; maxdim = 6), (; maxdim = 6, cutoff = 1.0e-6), (; maxdim = 20, mindim = 15, cutoff = 1.0e-6))
+        m, n = 90, 70
+        σ = 0.5 .^ (0:(n - 1))
+        X = first(TensorNetworkQuantumSimulator.qr_compact!(randn(elt, m, n)))
+        Y = first(TensorNetworkQuantumSimulator.qr_compact!(randn(elt, n, n)))
+        M = X * Diagonal(σ) * Y'
+        exact = TensorNetworkQuantumSimulator.trunc_svd!(
+            copy(M), nothing; maxdim = nothing, mindim = nothing, cutoff = nothing, kw...
+        )
+        alg = TensorNetworkQuantumSimulator.RandomizedSVD(; oversample = 10, niter = 2)
+        U, S, Vᴴ, ϵ = TensorNetworkQuantumSimulator.trunc_svd!(
+            copy(M), alg; maxdim = nothing, mindim = nothing, cutoff = nothing, kw...
+        )
+        @test size(S) == size(exact[2])
+        @test diag(S) ≈ diag(exact[2]) rtol = 1.0e-10
+        @test U * S * Vᴴ ≈ exact[1] * exact[2] * exact[3] rtol = 1.0e-10
+        @test ϵ^2 ≈ exact[4]^2 atol = 1.0e-13 * norm(M)^2
+        @test U' * U ≈ I
+    end
+
+    @testset "gate_split routes alg = \"randomized\"" begin
+        q1, q2, d, b = 8, 8, 2, 5
+        R1, R2 = randn(ComplexF64, q1, d, b), randn(ComplexF64, q2, d, b)
+        gate = reshape(randn(ComplexF64, d * d, d * d), d, d, d, d)
+        exact = gate_split(gate, R1, R2; maxdim = 3)
+        @test gate_split(gate, R1, R2; maxdim = 3, alg = "randomized")[3] ≈ exact[3]
+        sketched = gate_split(
+            gate, R1, R2; maxdim = 3, alg = TensorNetworkQuantumSimulator.RandomizedSVD(; oversample = 2)
+        )
+        @test length(sketched[3]) == 3
+        @test_throws ArgumentError gate_split(gate, R1, R2; alg = "randomized")
     end
 
     # Sides differ in size and in environment-leg count, so each side's matrices and axis counts have
