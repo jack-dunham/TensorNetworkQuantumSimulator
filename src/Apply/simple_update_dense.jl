@@ -323,8 +323,8 @@ svd_algorithm(alg) = alg
 trunc_svd!(M, alg; maxdim, mindim, cutoff) =
     svd_trunc!(M; trunc = truncation_strategy(; maxdim, mindim, cutoff), alg)
 
-# Falls back to the full SVD when the sketch would span the smaller side of `M`. The discarded
-# weight is taken from `norm(M)`, so it includes the weight outside the sketched range.
+# Falls back to the full SVD when the sketch would span the smaller side of `M`. The weight outside
+# the sketch, `norm(M)^2` less the sketched weight, is taken as zero below its rounding error.
 function trunc_svd!(M, alg::RandomizedSVD; maxdim, mindim, cutoff)
     m, n = size(M)
     isnothing(maxdim) && throw(ArgumentError("RandomizedSVD requires maxdim"))
@@ -339,7 +339,8 @@ function trunc_svd!(M, alg::RandomizedSVD; maxdim, mindim, cutoff)
     W, S, Zᴴ = svd_compact!(M' * Q)
     s = diagview(S)
     w = abs2.(Float64.(Array(s)))
-    outside = max(total - sum(w), 0.0)
+    outside = total - sum(w)
+    outside = outside <= 100 * eps(real(eltype(M))) * total ? 0.0 : outside
     tail = reverse(cumsum(reverse(w)))
     r = isnothing(cutoff) ? l :
         something(findfirst(k -> outside + get(tail, k + 1, 0.0) <= cutoff * total, 1:l), l)

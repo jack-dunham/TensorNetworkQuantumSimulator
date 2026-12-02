@@ -390,6 +390,20 @@ end
         @test U' * U ≈ I
     end
 
+    @testset "RandomizedSVD applies a cutoff below Float32 rounding" begin
+        X, Y = randn(Float32, 90, 12), randn(Float32, 12, 70)
+        M = X * Y
+        exact = TensorNetworkQuantumSimulator.trunc_svd!(
+            copy(M), nothing; maxdim = 30, mindim = nothing, cutoff = 1.0e-10
+        )
+        sketched = TensorNetworkQuantumSimulator.trunc_svd!(
+            copy(M), TensorNetworkQuantumSimulator.RandomizedSVD(; oversample = 10);
+            maxdim = 30, mindim = nothing, cutoff = 1.0e-10
+        )
+        @test size(exact[2], 1) == 12
+        @test size(sketched[2], 1) == 12
+    end
+
     @testset "gate_split routes alg = \"randomized\"" begin
         q1, q2, d, b = 8, 8, 2, 5
         R1, R2 = randn(ComplexF64, q1, d, b), randn(ComplexF64, q2, d, b)
