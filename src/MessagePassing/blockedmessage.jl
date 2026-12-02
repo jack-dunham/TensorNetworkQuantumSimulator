@@ -91,7 +91,7 @@ end
 
 # Both the checkpoint/reset and the per-step `tensorfree!` are needed: a `BufferAllocator` reclaims
 # on the reset and no-ops the free, a `ManualAllocator` mallocs and no-ops the reset.
-function _run_plan!(dest, slots, steps, backend, alloc)
+function _run_plan!(dest, slots, steps, backend, alloc; beta = TO.Zero())
     final = length(steps)
     cp = TO.allocator_checkpoint!(alloc)
     try
@@ -107,7 +107,7 @@ function _run_plan!(dest, slots, steps, backend, alloc)
             end
             TO.tensorcontract!(
                 C, A, s.pA, s.conjA, B, s.pB, s.conjB, s.pAB,
-                TO.One(), TO.Zero(), backend, alloc
+                TO.One(), k == final ? beta : TO.Zero(), backend, alloc
             )
             s.free_a && TO.tensorfree!(A, alloc)
             s.free_b && TO.tensorfree!(B, alloc)
@@ -119,11 +119,27 @@ function _run_plan!(dest, slots, steps, backend, alloc)
     return dest
 end
 
+# Elements in one block's largest intermediate.
+const BLOCKED_MESSAGE_BLOCKLENGTH = 2^25
+
+# A label of `tensors[2]` that only the closing layer shares, so it is summed in the closing step,
+# with its axis in each; `nothing` when the network has no such label.
+function _inner_cut(network)
+    n = length(network)
+    n >= 3 || return nothing
+    only_closer(l) = l > 0 && l in network[end] && !any(k -> l in network[k], [1; 3:(n - 1)])
+    L = findfirst(only_closer, network[2])
+    isnothing(L) && return nothing
+    label = network[2][L]
+    return (; second = L, closer = findfirst(==(label), network[end]))
+end
+
 # out[l_e', l_e] = Σ conj(T)[s, l_a', l_b', l_e'] ma[l_a, l_a'] mb[l_b, l_b'] T[s, l_a, l_b, l_e],
 # generalised to any number of legs. `tensors[1]`/`network[1]` is the layer being sliced; `-1` is
 # the bra's outgoing leg and `-2` the ket's.
 function blocked_message!(
-        out, tensors, network, conjs, sliced, slicedim, b, backend, alloc
+        out, tensors, network, conjs, sliced, slicedim, b, backend, alloc;
+        blocklength = BLOCKED_MESSAGE_BLOCKLENGTH
     )
     _BLOCKED_MESSAGE_HITS[] += 1
     # Checked here rather than left to the backend: Strided and Base promote mixed operands quietly,
@@ -137,6 +153,7 @@ function blocked_message!(
     slots[eachindex(tensors)] .= tensors
 
     ke = size(sliced, slicedim)
+    inner = _inner_cut(network)
     @debug "blocked message" backend blocksize = b nblocks = cld(ke, b) outgoing = ke steps =
         length(steps) arena_bytes = _arena_bytes(alloc)
     for lo in 1:b:ke
@@ -144,7 +161,20 @@ function blocked_message!(
         slots[1] = selectdim(sliced, slicedim, cols)
         # Stride-1 rows, so the closing gemm lands straight in it with no temporary.
         message_slice = view(out, :, cols)
-        _run_plan!(message_slice, slots, steps, backend, alloc)
+        if isnothing(inner)
+            _run_plan!(message_slice, slots, steps, backend, alloc)
+            continue
+        end
+        # Cutting the inner label bounds every intermediate; its blocks sum into the slice.
+        n = size(tensors[2], inner.second)
+        bi = clamp(blocklength * n ÷ max(length(slots[1]), 1), 1, n)
+        for (i, r) in enumerate(Iterators.partition(1:n, bi))
+            slots[2] = selectdim(tensors[2], inner.second, r)
+            slots[length(tensors)] = selectdim(tensors[end], inner.closer, r)
+            _run_plan!(
+                message_slice, slots, steps, backend, alloc; beta = i == 1 ? TO.Zero() : TO.One()
+            )
+        end
     end
     return out
 end
@@ -226,7 +256,8 @@ function set_default_kwargs(alg::Algorithm"blocked", bp_cache::AbstractBeliefPro
     # `b` defers to the outgoing dimension, `backend` to TensorOperations' own selection.
     b = get(alg.kwargs, :b, nothing)
     backend = get(alg.kwargs, :backend, nothing)
-    return Algorithm("blocked"; normalize, b, backend)
+    blocklength = get(alg.kwargs, :blocklength, BLOCKED_MESSAGE_BLOCKLENGTH)
+    return Algorithm("blocked"; normalize, b, backend, blocklength)
 end
 
 # Axes in order with `last` moved to the end, or `nothing` when it already is.
@@ -402,7 +433,10 @@ function _blocked_message(alg::Algorithm"blocked", bp_cache::AbstractBeliefPropa
             (isempty(op_entry) ? () : (oplabels,))..., closerlabels,
         ]
 
-        blocked_message!(out, tensors, net, conjs, sliced, slicedim, b, backend, alloc)
+        blocklength = something(get(alg.kwargs, :blocklength, nothing), BLOCKED_MESSAGE_BLOCKLENGTH)
+        blocked_message!(
+            out, tensors, net, conjs, sliced, slicedim, b, backend, alloc; blocklength
+        )
     finally
         TO.allocator_reset!(alloc, cp)
     end

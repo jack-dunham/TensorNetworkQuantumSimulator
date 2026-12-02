@@ -158,6 +158,30 @@ end
 end
 
 
+@testset "Blocked message with the inner leg cut: $label" for (label, g) in (("hexagonal", named_hexagonal_lattice_graph(2, 2)), ("grid", named_grid((3, 3))))
+    psi = random_tensornetworkstate(ComplexF64, g; bond_dimension = 5)
+    sinds = siteinds(psi)
+    ops = TNQS.TensorNetworkState(
+        TNQS.Dictionary(collect(vertices(g)), [TNQS.ITensors.op("Z", only(sinds[v])) for v in vertices(g)])
+    )
+    for net in (psi, TNQS.QuadraticForm(psi, ops))
+        bpc = TNQS._seed_default_messages!(TNQS.BeliefPropagationCache(net))
+        worst = 0.0
+        for e in TNQS.edges(bpc)
+            c, _ = TNQS.updated_message(TNQS.set_default_kwargs(TNQS.Algorithm("contract"), bpc), bpc, e)
+            for (b, bl) in ((1, 1), (2, 7), (nothing, 2^25))
+                m, _ = TNQS.updated_message(
+                    TNQS.set_default_kwargs(TNQS.Algorithm("blocked"; b, blocklength = bl), bpc), bpc, e
+                )
+                worst = max(worst, norm(m - c) / norm(c))
+            end
+        end
+        @test worst < 1.0e-12
+    end
+    @test !isnothing(TNQS._inner_cut([[1, 2, -2], [1, 3], [3, 2, -1]]))
+    @test isnothing(TNQS._inner_cut([[1, 2, -2], [1, 3], [3, 4], [4, 2, -1]]))
+end
+
 # A degree-4 vertex -- what a square lattice is made of -- has three incoming messages, which the
 # hand-written kernel could not express at all.
 @testset "Blocked message on a degree-4 vertex" begin
